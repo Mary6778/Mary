@@ -6,6 +6,7 @@
 #   SERVER_ADDR=ddns.example.com bash <(curl -fsSL URL)   # 客户端连接地址(NAT/动态IP,自签模式)
 #   SS_PORT=8388 TUIC_PORT=443 bash <(curl -fsSL URL)     # 默认全部随机
 #   SUB=0 bash <(curl -fsSL URL)                          # 不开订阅服务
+#   SNI=example.com bash <(curl -fsSL URL)                # 自定义 TLS 站点名 (默认 addons.mozilla.org)
 # 安装后管理: sbx (无参数查看全部命令)
 
 set -euo pipefail
@@ -630,7 +631,7 @@ if [[ "$SS_PORT" == "$TUIC_PORT" ]]; then red "SS 与 TUIC 端口不能相同"; 
 
 # ---------- 证书 ----------
 INSECURE=0
-SNI="bing.com"
+SNI="${SNI:-addons.mozilla.org}"
 SPKI_B64=""
 DER_HEX=""
 if [[ -n "$DOMAIN" ]]; then
