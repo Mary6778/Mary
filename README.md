@@ -21,5 +21,5 @@ Run the BBR acceleration script
 
 Deploy a multi-protocol Sing-box instance with a one-click script
 	
-	bash <(wget -qO- https://raw.githubusercontent.com/kutnahola/sing-box/install-ss2022-tuic.sh)
+	bash <(wget -qO- https://raw.githubusercontent.com/Mary6778/Mary/install-ss2022-tuic.sh)
 	
