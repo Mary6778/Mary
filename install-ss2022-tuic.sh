@@ -7,6 +7,7 @@
 #   SS_PORT=8388 TUIC_PORT=443 bash <(curl -fsSL URL)     # 默认全部随机
 #   SUB=0 bash <(curl -fsSL URL)                          # 不开订阅服务
 #   SNI=example.com bash <(curl -fsSL URL)                # 自定义 TLS 站点名 (默认 addons.mozilla.org)
+#   SERVER_DNS=cloudflare bash <(curl -fsSL URL)          # 服务端 DNS: google(默认) | google-udp | cloudflare | system
 #   RULE_CDN=github bash <(curl -fsSL URL)                # 规则集源: jsdelivr(默认) | github
 # 安装后管理: sbx (无参数查看全部命令)
 
@@ -39,7 +40,7 @@ green() { echo -e "\033[32m$*\033[0m"; }
 yellow(){ echo -e "\033[33m$*\033[0m"; }
 
 # ---------- 状态持久化 ----------
-STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN"
+STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN SERVER_DNS"
 save_state() {
   local v
   : > "$STATE"; chmod 600 "$STATE"
@@ -99,7 +100,21 @@ fw() {
 }
 
 # ---------- 服务端配置 ----------
+# 服务端 DNS: VPS 代替客户端解析域名时使用的上游 (客户端用 FakeIP，域名由服务端解析)
+#   google = Google DoT 8.8.8.8 | google-udp = Google 明文 | cloudflare = Cloudflare DoT | system = 系统默认
+server_dns_json() {
+  local srv=""
+  case "${SERVER_DNS:-google}" in
+    google)      srv='{ "type": "tls", "tag": "upstream", "server": "8.8.8.8" }' ;;
+    google-udp)  srv='{ "type": "udp", "tag": "upstream", "server": "8.8.8.8" }' ;;
+    cloudflare)  srv='{ "type": "tls", "tag": "upstream", "server": "1.1.1.1" }' ;;
+    *)           return 0 ;;
+  esac
+  printf ',\n  "dns": {\n    "servers": [ %s ],\n    "strategy": "prefer_ipv4"\n  },\n  "route": { "default_domain_resolver": "upstream" }' "$srv"
+}
 build_server_conf() {
+  local DNS_JSON
+  DNS_JSON="$(server_dns_json)"
   cat > "$CONF" <<EOF
 {
   "log": { "level": "warn" },
@@ -129,7 +144,7 @@ build_server_conf() {
       }
     }
   ],
-  "outbounds": [ { "type": "direct", "tag": "direct" } ]
+  "outbounds": [ { "type": "direct", "tag": "direct" } ]${DNS_JSON}
 }
 EOF
 }
@@ -496,6 +511,8 @@ SNI: ${SNI}
 小火箭专用链接(SS): ${SR_SS_LINK}
 小火箭专用链接(TUIC): ${SR_TUIC_LINK}
 
+服务端 DNS: ${SERVER_DNS:-google}
+
 $(cat "$SUB_INFO")
 EOF
   chmod 600 "$INFO" "$SUB_INFO"
@@ -522,6 +539,7 @@ sbx_usage() {
   set tuic-port [端口|random] 修改 TUIC 端口
   set sub-port [端口|random]  修改订阅端口
   set addr <IP或域名>         修改客户端连接地址 (NAT/动态IP可填 DDNS 域名)
+  set dns google|google-udp|cloudflare|system  服务端解析域名用的 DNS (默认 google)
   set rule-cdn jsdelivr|github  切换 sing-box 规则集下载源 (国内默认 jsdelivr 镜像)
   reset ss-pass              重置 SS-2022 密钥
   reset tuic                 重置 TUIC 的 UUID 和密码
@@ -558,6 +576,11 @@ sbx_set() {
       new="$(pick_port "$val" "$SS_PORT" "$TUIC_PORT")" || return 1
       old="$SUB_PORT"; SUB_PORT="$new"
       if [[ "$SUB" == "1" ]]; then fw open tcp "$new"; fw close tcp "$old"; fi ;;
+    dns)
+      case "$val" in google|google-udp|cloudflare|system) ;; *) red "可选值: google | google-udp | cloudflare | system"; return 1 ;; esac
+      [[ "$val" == "${SERVER_DNS:-google}" ]] && { yellow "DNS 未变化"; return 0; }
+      old="${SERVER_DNS:-google}"; SERVER_DNS="$val"
+      if ! commit_server; then SERVER_DNS="$old"; red "修改失败，已回滚"; return 1; fi ;;
     rule-cdn)
       [[ "$val" == "jsdelivr" || "$val" == "github" ]] || { red "可选值: jsdelivr | github"; return 1; }
       RULE_CDN="$val" ;;
@@ -688,6 +711,7 @@ SS_PORT="${SS_PORT:-}"; TUIC_PORT="${TUIC_PORT:-}"; SUB_PORT="${SUB_PORT:-}"
 [[ -n "$SUB_PORT" ]] || SUB_PORT="$(rand_port "$SS_PORT" "$TUIC_PORT")"
 SUB="${SUB:-1}"
 RULE_CDN="${RULE_CDN:-jsdelivr}"
+SERVER_DNS="${SERVER_DNS:-google}"
 DOMAIN="${DOMAIN:-}"
 SS_METHOD="2022-blake3-aes-128-gcm"
 SS_PASS="$(openssl rand -base64 16)"
