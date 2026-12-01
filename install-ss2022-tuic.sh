@@ -7,6 +7,7 @@
 #   SS_PORT=8388 TUIC_PORT=443 bash <(curl -fsSL URL)     # 默认全部随机
 #   SUB=0 bash <(curl -fsSL URL)                          # 不开订阅服务
 #   SNI=example.com bash <(curl -fsSL URL)                # 自定义 TLS 站点名 (默认 addons.mozilla.org)
+#   RULE_CDN=github bash <(curl -fsSL URL)                # 规则集源: jsdelivr(默认) | github
 # 安装后管理: sbx (无参数查看全部命令)
 
 set -euo pipefail
@@ -38,7 +39,7 @@ green() { echo -e "\033[32m$*\033[0m"; }
 yellow(){ echo -e "\033[33m$*\033[0m"; }
 
 # ---------- 状态持久化 ----------
-STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST"
+STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN"
 save_state() {
   local v
   : > "$STATE"; chmod 600 "$STATE"
@@ -118,6 +119,7 @@ build_server_conf() {
       "listen_port": ${TUIC_PORT},
       "users": [ { "uuid": "${TUIC_UUID}", "password": "${TUIC_PASS}" } ],
       "congestion_control": "bbr",
+      "zero_rtt_handshake": false,
       "tls": {
         "enabled": true,
         "server_name": "${SNI}",
@@ -155,11 +157,18 @@ build_links() {
   ui="$(printf '%s:%s' "$SS_METHOD" "$SS_PASS" | base64 -w0 | tr '+/' '-_' | tr -d '=')"
   SS_LINK="ss://${ui}@${URL_HOST}:${SS_PORT}#SS2022"
   TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASS}@${URL_HOST}:${TUIC_PORT}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=${SNI}&allow_insecure=${INSECURE}#TUIC"
+  # Shadowrocket(小火箭)专用: SS 用整段 base64 的传统格式; TUIC 用 peer= 指定 SNI，自签证书用 hpkp= 证书指纹固定，不用 allow_insecure
+  local HPKP="" FP_COLON
+  if [[ "$INSECURE" == "1" && -n "$DER_HEX" ]]; then
+    FP_COLON="$(printf '%s' "$DER_HEX" | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')"
+    HPKP="&hpkp=${FP_COLON}"
+  fi
+  SR_SS_LINK="ss://$(printf '%s:%s@%s:%s' "$SS_METHOD" "$SS_PASS" "$URL_HOST" "$SS_PORT" | base64 -w0)#SS2022"
+  SR_TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASS}@${URL_HOST}:${TUIC_PORT}?peer=${SNI}&congestion_control=bbr&udp_relay_mode=native&alpn=h3${HPKP}#TUIC"
 }
 
 # ---------- 客户端配置生成 ----------
 gen_client_files() {
-  local CN_JSON='"cn","baidu.com","qq.com","taobao.com","alicdn.com","bilibili.com","163.com","zhihu.com","jd.com","douyin.com","weibo.com","aliyun.com"'
   local TLS_PIN="" CLASH_FP="" CLASH_SKIP="false"
   if [[ "$INSECURE" == "1" ]]; then
     TLS_PIN=",
@@ -169,8 +178,9 @@ gen_client_files() {
   fi
   mkdir -p "$SUB_DIR"
 
-  # 1) base64 通用订阅 (v2rayN / Shadowrocket / NekoBox 等)
+  # 1) base64 订阅: 通用 (v2rayN / NekoBox 等) 与 小火箭专用
   printf '%s\n%s\n' "$SS_LINK" "$TUIC_LINK" | base64 -w0 > "$SUB_DIR/base64.txt"
+  printf '%s\n%s\n' "$SR_SS_LINK" "$SR_TUIC_LINK" | base64 -w0 > "$SUB_DIR/shadowrocket.txt"
 
   # 分流列表 (内联，不依赖远程规则集，减少 iOS 内存占用与下载失败风险，可自行增删)
   local AI_DOMAINS="openai.com chatgpt.com oaistatic.com oaiusercontent.com anthropic.com claude.ai claudeusercontent.com gemini.google.com bard.google.com aistudio.google.com ai.google.dev generativelanguage.googleapis.com perplexity.ai x.ai grok.com copilot.microsoft.com"
@@ -188,45 +198,75 @@ gen_client_files() {
   TG_Y="$(yaml_rules DOMAIN-SUFFIX Telegram "" $TG_DOMAINS)"
   TGC_Y="$(yaml_rules IP-CIDR Telegram ",no-resolve" $TG_CIDRS)"
 
-  # 2) sing-box 客户端配置 (sing-box MT / SFA / SFI / SFM, 需 sing-box 1.13+)
-  #    分组: Auto(自动) / AI / YouTube / Telegram / Proxy
+  # 2) sing-box 客户端配置 (sing-box MT / SFA / SFI / SFM, 需 sing-box 1.14+)
+  #    DNS 与分流规则参考 fscarmen/client_template 的 sing-box 模板，并按 1.14 写法修正:
+  #    - DNS 规则里 server:"block" 改为 action:"reject"
+  #    - 移除已被弃用的 block 出站
+  #    已去掉模板里的 geosite-geolocation-!cn 规则: 它只是把其余国外流量指向 final 同一出站，效果重复，且是体积最大的规则集之一
+  #    规则集为远程 .srs，客户端每 24 小时自动更新；镜像源可用 `sbx set rule-cdn jsdelivr|github` 切换
+  local RS_SITE RS_IP
+  if [[ "${RULE_CDN:-jsdelivr}" == "github" ]]; then
+    RS_SITE="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
+    RS_IP="https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set"
+  else
+    RS_SITE="https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set"
+    RS_IP="https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set"
+  fi
+  local RULE_SETS="" t
+  for t in geosite-category-ads-all geosite-cn geoip-cn geosite-openai geosite-anthropic geosite-google-gemini geosite-youtube geosite-netflix geosite-telegram; do
+    local base="$RS_SITE"; [[ "$t" == geoip-* ]] && base="$RS_IP"
+    RULE_SETS+="      { \"type\": \"remote\", \"tag\": \"${t}\", \"url\": \"${base}/${t}.srs\", \"update_interval\": \"24h0m0s\" },
+"
+  done
+  RULE_SETS="${RULE_SETS%,
+}"
   cat > "$SUB_DIR/sing-box.json" <<EOF
 {
-  "log": { "level": "warn" },
+  "log": { "level": "warn", "timestamp": true },
+  "experimental": {
+    "cache_file": { "enabled": true, "store_fakeip": true, "store_dns": true },
+    "clash_api": { "external_controller": "127.0.0.1:9090", "default_mode": "rule" }
+  },
+  "ntp": { "enabled": true, "server": "time.apple.com", "server_port": 123, "interval": "60m" },
+  "http_clients": [ { "tag": "http-client-direct" } ],
   "dns": {
     "servers": [
-      { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": "Proxy" },
-      { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
+      { "type": "tls", "tag": "google", "detour": "♻️ 自动选择", "server": "8.8.8.8" },
+      { "type": "https", "tag": "local", "server": "223.5.5.5" },
+      { "type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15" }
     ],
     "rules": [
-      { "domain_suffix": [${CN_JSON}], "server": "dns-local" }
+      { "clash_mode": "Direct", "server": "local" },
+      { "clash_mode": "Global", "server": "google" },
+      { "query_type": ["AAAA"], "action": "reject" },
+      { "rule_set": "geosite-cn", "server": "local" },
+      { "query_type": ["A"], "server": "fakeip" }
     ],
-    "final": "dns-remote"
+    "strategy": "prefer_ipv4"
   },
   "inbounds": [
     {
       "type": "tun",
       "tag": "tun-in",
-      "address": ["172.19.0.1/30"],
+      "address": "172.19.0.1/30",
       "auto_route": true,
-      "stack": "mixed"
-    }
+      "strict_route": true,
+      "platform": { "http_proxy": { "enabled": true, "server": "127.0.0.1", "server_port": 7890 } }
+    },
+    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890 }
   ],
   "outbounds": [
-    { "type": "selector", "tag": "Proxy", "outbounds": ["Auto", "tuic", "ss", "direct"], "default": "Auto" },
-    { "type": "selector", "tag": "AI", "outbounds": ["Proxy", "Auto", "tuic", "ss"], "default": "Proxy" },
-    { "type": "selector", "tag": "YouTube", "outbounds": ["Proxy", "Auto", "tuic", "ss"], "default": "Proxy" },
-    { "type": "selector", "tag": "Telegram", "outbounds": ["Proxy", "Auto", "tuic", "ss"], "default": "Proxy" },
-    { "type": "urltest", "tag": "Auto", "outbounds": ["tuic", "ss"], "url": "https://www.gstatic.com/generate_204", "interval": "5m" },
     {
       "type": "tuic",
-      "tag": "tuic",
+      "tag": "TUIC",
       "server": "${SERVER}",
       "server_port": ${TUIC_PORT},
       "uuid": "${TUIC_UUID}",
       "password": "${TUIC_PASS}",
       "congestion_control": "bbr",
       "udp_relay_mode": "native",
+      "zero_rtt_handshake": false,
+      "heartbeat": "10s",
       "tls": {
         "enabled": true,
         "server_name": "${SNI}",
@@ -235,28 +275,47 @@ gen_client_files() {
     },
     {
       "type": "shadowsocks",
-      "tag": "ss",
+      "tag": "SS2022",
       "server": "${SERVER}",
       "server_port": ${SS_PORT},
       "method": "${SS_METHOD}",
       "password": "${SS_PASS}"
     },
-    { "type": "direct", "tag": "direct" }
+    { "type": "urltest", "tag": "♻️ 自动选择", "outbounds": ["TUIC", "SS2022"], "url": "http://www.gstatic.com/generate_204", "interval": "5m0s", "tolerance": 50 },
+    { "type": "selector", "tag": "🤖 AI", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "TUIC", "SS2022"] },
+    { "type": "selector", "tag": "▶️ YouTube", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "TUIC", "SS2022"] },
+    { "type": "selector", "tag": "📱 Telegram", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "TUIC", "SS2022"] },
+    { "type": "selector", "tag": "✈️ Proxy", "outbounds": ["♻️ 自动选择", "🎯 direct", "TUIC", "SS2022"] },
+    { "type": "direct", "tag": "🎯 direct" }
   ],
   "route": {
+    "default_http_client": "http-client-direct",
     "rules": [
       { "action": "sniff" },
+      { "clash_mode": "Direct", "outbound": "🎯 direct" },
+      { "clash_mode": "Global", "outbound": "✈️ Proxy" },
       { "protocol": "dns", "action": "hijack-dns" },
-      { "ip_is_private": true, "outbound": "direct" },
-      { "domain_suffix": ${AI_J}, "outbound": "AI" },
-      { "domain_suffix": ${YT_J}, "outbound": "YouTube" },
-      { "domain_suffix": ${TG_J}, "outbound": "Telegram" },
-      { "ip_cidr": ${TGC_J}, "outbound": "Telegram" },
-      { "domain_suffix": [${CN_JSON}], "outbound": "direct" }
+      { "rule_set": "geosite-category-ads-all", "action": "reject" },
+      { "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct" },
+      { "ip_is_private": true, "outbound": "🎯 direct" },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          { "rule_set": ["geosite-openai", "geosite-anthropic", "geosite-google-gemini"] },
+          { "domain_suffix": ["chatgpt.com", "claude.ai", "gateway.ai.cloudflare.com", "grok.com", "groq.com", "meta.ai", "openart.ai", "openrouter.ai", "perplexity.ai", "x.ai"] }
+        ],
+        "outbound": "🤖 AI"
+      },
+      { "rule_set": ["geosite-youtube", "geosite-netflix"], "outbound": "▶️ YouTube" },
+      { "rule_set": "geosite-telegram", "outbound": "📱 Telegram" }
     ],
-    "final": "Proxy",
+    "rule_set": [
+${RULE_SETS}
+    ],
+    "final": "♻️ 自动选择",
     "auto_detect_interface": true,
-    "default_domain_resolver": "dns-local"
+    "default_domain_resolver": "local"
   }
 }
 EOF
@@ -333,15 +392,19 @@ FILES = {
     "sing-box": ("sing-box.json", "application/json; charset=utf-8"),
     "clash": ("clash.yaml", "text/yaml; charset=utf-8"),
     "base64": ("base64.txt", "text/plain; charset=utf-8"),
+    "shadowrocket": ("shadowrocket.txt", "text/plain; charset=utf-8"),
 }
 ALIAS = {"sing-box": "sing-box", "singbox": "sing-box", "sfa": "sing-box",
          "clash": "clash", "mihomo": "clash",
-         "base64": "base64", "v2rayn": "base64", "shadowrocket": "base64"}
+         "base64": "base64", "v2rayn": "base64",
+         "shadowrocket": "shadowrocket", "sr": "shadowrocket", "xiaohuojian": "shadowrocket"}
 
 def pick(ua):
     u = (ua or "").lower()
     if any(k in u for k in ("clash", "mihomo", "verge", "stash")):
         return "clash"
+    if "shadowrocket" in u:
+        return "shadowrocket"
     if any(k in u for k in ("sing-box", "singbox", "sfa", "sfi", "sfm")):
         return "sing-box"
     return "base64"
@@ -372,9 +435,9 @@ ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 PYEOF
 }
 
-SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_CLASH=""; SUB_URL_B64=""
+SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_SR=""; SUB_URL_CLASH=""; SUB_URL_B64=""
 sub_service_apply() {
-  SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_CLASH=""; SUB_URL_B64=""
+  SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_SR=""; SUB_URL_CLASH=""; SUB_URL_B64=""
   if [[ "$SUB" == "1" ]]; then
     write_sub_server
     cat > "$UNIT_FILE" <<EOF
@@ -393,7 +456,7 @@ EOF
     systemctl enable sing-box-sub >/dev/null 2>&1
     systemctl restart sing-box-sub
     local B="http://${SUB_HOST}:${SUB_PORT}/${SUB_TOKEN}"
-    SUB_URL_AUTO="$B/auto"; SUB_URL_SB="$B/sing-box"; SUB_URL_CLASH="$B/clash"; SUB_URL_B64="$B/base64"
+    SUB_URL_AUTO="$B/auto"; SUB_URL_SB="$B/sing-box"; SUB_URL_SR="$B/shadowrocket"; SUB_URL_CLASH="$B/clash"; SUB_URL_B64="$B/base64"
   else
     systemctl disable --now sing-box-sub >/dev/null 2>&1 || true
     rm -f "$UNIT_FILE"
@@ -405,11 +468,12 @@ EOF
 write_info() {
   cat > "$SUB_INFO" <<EOF
 ===== 订阅 =====
-自适应(按客户端自动识别): ${SUB_URL_AUTO:-未启用 (sbx sub on 开启)}
-sing-box MT / SFA / SFI / SFM : ${SUB_URL_SB:-未启用}
-Clash / Mihomo / Verge        : ${SUB_URL_CLASH:-未启用}
-v2rayN / Shadowrocket (base64): ${SUB_URL_B64:-未启用}
-配置文件目录: ${SUB_DIR}  (sing-box.json / clash.yaml / base64.txt)
+sing-box MT / SFA / SFI / SFM : ${SUB_URL_SB:-未启用 (sbx sub on 开启)}
+Shadowrocket (小火箭)          : ${SUB_URL_SR:-未启用}
+自适应(按客户端自动识别)       : ${SUB_URL_AUTO:-未启用}
+Clash / Mihomo (次要)          : ${SUB_URL_CLASH:-未启用}
+v2rayN 等通用 base64 (次要)    : ${SUB_URL_B64:-未启用}
+配置文件目录: ${SUB_DIR}  (sing-box.json / shadowrocket.txt / clash.yaml / base64.txt)
 EOF
   cat > "$INFO" <<EOF
 ===== Shadowsocks-2022 =====
@@ -429,6 +493,8 @@ ALPN: h3
 SNI: ${SNI}
 证书: $([[ "$INSECURE" == "1" ]] && echo "自签 (sing-box 用公钥SHA256: ${SPKI_B64} ; Clash 用证书指纹: ${DER_HEX})" || echo "受信任证书 (acme.sh)")
 链接: ${TUIC_LINK}
+小火箭专用链接(SS): ${SR_SS_LINK}
+小火箭专用链接(TUIC): ${SR_TUIC_LINK}
 
 $(cat "$SUB_INFO")
 EOF
@@ -456,6 +522,7 @@ sbx_usage() {
   set tuic-port [端口|random] 修改 TUIC 端口
   set sub-port [端口|random]  修改订阅端口
   set addr <IP或域名>         修改客户端连接地址 (NAT/动态IP可填 DDNS 域名)
+  set rule-cdn jsdelivr|github  切换 sing-box 规则集下载源 (国内默认 jsdelivr 镜像)
   reset ss-pass              重置 SS-2022 密钥
   reset tuic                 重置 TUIC 的 UUID 和密码
   reset token                重置订阅路径 token
@@ -491,6 +558,9 @@ sbx_set() {
       new="$(pick_port "$val" "$SS_PORT" "$TUIC_PORT")" || return 1
       old="$SUB_PORT"; SUB_PORT="$new"
       if [[ "$SUB" == "1" ]]; then fw open tcp "$new"; fw close tcp "$old"; fi ;;
+    rule-cdn)
+      [[ "$val" == "jsdelivr" || "$val" == "github" ]] || { red "可选值: jsdelivr | github"; return 1; }
+      RULE_CDN="$val" ;;
     addr)
       [[ "$val" =~ ^[A-Za-z0-9._:-]+$ ]] || { red "地址无效，请填写 IP 或域名"; return 1; }
       SERVER="$val"; SUB_HOST="$val"; [[ "$val" == *:* ]] && SUB_HOST="[$val]" ;;
@@ -509,7 +579,7 @@ sbx_reset() {
       commit_server || { SS_PASS="$oldp"; red "修改失败，已回滚"; return 1; } ;;
     tuic)
       local ou="$TUIC_UUID" op="$TUIC_PASS"
-      TUIC_UUID="$(cat /proc/sys/kernel/random/uuid)"; TUIC_PASS="$(openssl rand -hex 8)"
+      TUIC_UUID="$(cat /proc/sys/kernel/random/uuid)"; TUIC_PASS="$TUIC_UUID"
       commit_server || { TUIC_UUID="$ou"; TUIC_PASS="$op"; red "修改失败，已回滚"; return 1; } ;;
     token)
       SUB_TOKEN="$(openssl rand -hex 12)" ;;
@@ -617,11 +687,12 @@ SS_PORT="${SS_PORT:-}"; TUIC_PORT="${TUIC_PORT:-}"; SUB_PORT="${SUB_PORT:-}"
 [[ -n "$TUIC_PORT" ]] || TUIC_PORT="$(rand_port "$SS_PORT")"
 [[ -n "$SUB_PORT" ]] || SUB_PORT="$(rand_port "$SS_PORT" "$TUIC_PORT")"
 SUB="${SUB:-1}"
+RULE_CDN="${RULE_CDN:-jsdelivr}"
 DOMAIN="${DOMAIN:-}"
 SS_METHOD="2022-blake3-aes-128-gcm"
 SS_PASS="$(openssl rand -base64 16)"
 TUIC_UUID="$(cat /proc/sys/kernel/random/uuid)"
-TUIC_PASS="$(openssl rand -hex 8)"
+TUIC_PASS="$TUIC_UUID"   # 密码与 UUID 相同: 兼容不同客户端对 uuid:password 顺序的差异
 SUB_TOKEN="$(openssl rand -hex 12)"
 
 for p in "$SS_PORT" "$TUIC_PORT"; do
