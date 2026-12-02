@@ -8,6 +8,7 @@
 #   SUB=0 bash <(curl -fsSL URL)                          # 不开订阅服务
 #   SNI=example.com bash <(curl -fsSL URL)                # 自定义 TLS 站点名 (默认 addons.mozilla.org)
 #   NODE_NAME=myvps NODE_FLAG=US bash <(curl -fsSL URL)     # 节点名 = 国旗 + VPS名称(默认主机名) + 协议名; 国旗默认按出口IP检测, NODE_FLAG=none 不显示
+#   ADBLOCK=0 bash <(curl -fsSL URL)                      # 关闭客户端广告拦截规则集 (更省 iOS 内存)
 #   SERVER_DNS=cloudflare bash <(curl -fsSL URL)          # 服务端 DNS: system(默认) | google | google-udp | cloudflare
 #   RULE_CDN=github bash <(curl -fsSL URL)                # 规则集源: jsdelivr(默认) | github
 # 安装后管理: sbx (无参数查看全部命令)
@@ -33,7 +34,9 @@ SUB_DIR="$CONF_DIR/sub"
 STATE="$CONF_DIR/state.env"
 CERT="$CONF_DIR/cert.pem"
 KEY="$CONF_DIR/key.pem"
-UNIT_FILE="${UNIT_FILE:-/etc/systemd/system/sing-box-sub.service}"
+UNIT_FILE="${UNIT_FILE:-/etc/systemd/system/sing-box-sub.service}"   # 旧版常驻订阅服务，仅用于清理
+UNIT_SOCK="${UNIT_SOCK:-/etc/systemd/system/sing-box-sub.socket}"
+UNIT_SVC="${UNIT_SVC:-/etc/systemd/system/sing-box-sub@.service}"
 SBX_BIN="${SBX_BIN:-/usr/local/bin/sbx}"
 
 red()   { echo -e "\033[31m$*\033[0m"; }
@@ -41,7 +44,7 @@ green() { echo -e "\033[32m$*\033[0m"; }
 yellow(){ echo -e "\033[33m$*\033[0m"; }
 
 # ---------- 状态持久化 ----------
-STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN SERVER_DNS NODE_FLAG NODE_NAME"
+STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN SERVER_DNS NODE_FLAG NODE_NAME ADBLOCK"
 save_state() {
   local v
   : > "$STATE"; chmod 600 "$STATE"
@@ -167,9 +170,25 @@ commit_server() {
 }
 
 # ---------- 节点名称 / 国旗 ----------
-urlenc() { python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$1"; }
-flag_from_code() {  # 两位国家代码 -> 国旗 emoji
-  python3 -c 'import sys;c=sys.argv[1].upper();print("".join(chr(0x1F1E6+ord(x)-65) for x in c))' "$1"
+urlenc() {  # 逐字节百分号编码 (纯 bash)
+  local LC_ALL=C str="$1" i c out=""
+  for ((i = 0; i < ${#str}; i++)); do
+    c="${str:i:1}"
+    case "$c" in
+      [A-Za-z0-9._~-]) out+="$c" ;;
+      *) out+="$(printf '%%%02X' "'$c")" ;;
+    esac
+  done
+  printf '%s\n' "$out"
+}
+flag_from_code() {  # 两位国家代码 -> 国旗 emoji (区域指示符 U+1F1E6.. 的 UTF-8: F0 9F 87 A6..BF)
+  local c="${1^^}" i n out="" b
+  for ((i = 0; i < ${#c}; i++)); do
+    n=$(( $(printf '%d' "'${c:i:1}") - 65 ))
+    printf -v b '%02x' $((0xA6 + n))
+    out+="$(printf "\xF0\x9F\x87\x$b")"
+  done
+  printf '%s\n' "$out"
 }
 detect_flag() {  # 按 VPS 出口 IP 查询国家，失败则返回空
   local code="" u
@@ -216,34 +235,15 @@ build_links() {
 # ---------- 客户端配置生成 ----------
 gen_client_files() {
   node_names
-  local TLS_PIN="" CLASH_FP="" CLASH_SKIP="false"
+  local TLS_PIN=""
   if [[ "$INSECURE" == "1" ]]; then
     TLS_PIN=",
         \"certificate_public_key_sha256\": [\"${SPKI_B64}\"]"
-    CLASH_FP="
-    fingerprint: ${DER_HEX}"
   fi
   mkdir -p "$SUB_DIR"
 
-  # 1) base64 订阅: 通用 (v2rayN / NekoBox 等) 与 小火箭专用
-  printf '%s\n%s\n' "$SS_LINK" "$TUIC_LINK" | base64 -w0 > "$SUB_DIR/base64.txt"
+  # 1) 小火箭订阅 (base64 的节点链接)
   printf '%s\n%s\n' "$SR_SS_LINK" "$SR_TUIC_LINK" | base64 -w0 > "$SUB_DIR/shadowrocket.txt"
-
-  # 分流列表 (内联，不依赖远程规则集，减少 iOS 内存占用与下载失败风险，可自行增删)
-  local AI_DOMAINS="openai.com chatgpt.com oaistatic.com oaiusercontent.com anthropic.com claude.ai claudeusercontent.com gemini.google.com bard.google.com aistudio.google.com ai.google.dev generativelanguage.googleapis.com perplexity.ai x.ai grok.com copilot.microsoft.com"
-  local YT_DOMAINS="youtube.com youtu.be ytimg.com googlevideo.com youtubei.googleapis.com ggpht.com youtube-nocookie.com"
-  local TG_DOMAINS="t.me telegram.org telegram.me telegra.ph telesco.pe tdesktop.com cdn-telegram.org"
-  local TG_CIDRS="91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 149.154.160.0/20 185.76.151.0/24 2001:b28:f23d::/48 2001:b28:f23f::/48 2001:67c:4e8::/48"
-  json_arr() { local o="" x; for x in "$@"; do o+="\"$x\","; done; echo "[${o%,}]"; }
-  yaml_rules() { local t="$1" g="$2" e="$3" x; shift 3; for x in "$@"; do echo "  - ${t},${x},${g}${e}"; done; }
-  local AI_J YT_J TG_J TGC_J
-  AI_J="$(json_arr $AI_DOMAINS)"; YT_J="$(json_arr $YT_DOMAINS)"
-  TG_J="$(json_arr $TG_DOMAINS)"; TGC_J="$(json_arr $TG_CIDRS)"
-  local AI_Y YT_Y TG_Y TGC_Y
-  AI_Y="$(yaml_rules DOMAIN-SUFFIX AI "" $AI_DOMAINS)"
-  YT_Y="$(yaml_rules DOMAIN-SUFFIX YouTube "" $YT_DOMAINS)"
-  TG_Y="$(yaml_rules DOMAIN-SUFFIX Telegram "" $TG_DOMAINS)"
-  TGC_Y="$(yaml_rules IP-CIDR Telegram ",no-resolve" $TG_CIDRS)"
 
   # 2) sing-box 客户端配置 (sing-box MT / SFA / SFI / SFM, 需 sing-box 1.14+)
   #    DNS 与分流规则参考 fscarmen/client_template 的 sing-box 模板，并按 1.14 写法修正:
@@ -260,7 +260,10 @@ gen_client_files() {
     RS_IP="https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set"
   fi
   local RULE_SETS="" t
+  local ADS_RULE=""
+  [[ "${ADBLOCK:-1}" != "0" ]] && ADS_RULE='      { "rule_set": "geosite-category-ads-all", "action": "reject" },'
   for t in geosite-category-ads-all geosite-cn geoip-cn geosite-openai geosite-anthropic geosite-google-gemini geosite-youtube geosite-netflix geosite-telegram; do
+    [[ "${ADBLOCK:-1}" == "0" && "$t" == geosite-category-ads-all ]] && continue
     local base="$RS_SITE"; [[ "$t" == geoip-* ]] && base="$RS_IP"
     RULE_SETS+="      { \"type\": \"remote\", \"tag\": \"${t}\", \"url\": \"${base}/${t}.srs\", \"update_interval\": \"24h0m0s\" },
 "
@@ -342,7 +345,7 @@ gen_client_files() {
       { "clash_mode": "Direct", "outbound": "🎯 direct" },
       { "clash_mode": "Global", "outbound": "✈️ Proxy" },
       { "protocol": "dns", "action": "hijack-dns" },
-      { "rule_set": "geosite-category-ads-all", "action": "reject" },
+${ADS_RULE}
       { "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct" },
       { "ip_is_private": true, "outbound": "🎯 direct" },
       {
@@ -366,147 +369,91 @@ ${RULE_SETS}
   }
 }
 EOF
-
-  # 3) Clash / Mihomo 配置 (同样的五个分组)
-  cat > "$SUB_DIR/clash.yaml" <<EOF
-mixed-port: 7890
-allow-lan: false
-mode: rule
-log-level: warning
-ipv6: false
-dns:
-  enable: true
-  ipv6: false
-  nameserver: [223.5.5.5, 119.29.29.29]
-proxies:
-  - name: "${N_SS}"
-    type: ss
-    server: ${SERVER}
-    port: ${SS_PORT}
-    cipher: ${SS_METHOD}
-    password: "${SS_PASS}"
-    udp: true
-  - name: "${N_TUIC}"
-    type: tuic
-    server: ${SERVER}
-    port: ${TUIC_PORT}
-    uuid: ${TUIC_UUID}
-    password: ${TUIC_PASS}
-    alpn: [h3]
-    udp-relay-mode: native
-    congestion-controller: bbr
-    sni: ${SNI}
-    skip-cert-verify: ${CLASH_SKIP}${CLASH_FP}
-proxy-groups:
-  - name: Auto
-    type: url-test
-    proxies: ["${N_TUIC}", "${N_SS}"]
-    url: https://www.gstatic.com/generate_204
-    interval: 300
-  - name: Proxy
-    type: select
-    proxies: [Auto, "${N_TUIC}", "${N_SS}", DIRECT]
-  - name: AI
-    type: select
-    proxies: [Proxy, Auto, "${N_TUIC}", "${N_SS}"]
-  - name: YouTube
-    type: select
-    proxies: [Proxy, Auto, "${N_TUIC}", "${N_SS}"]
-  - name: Telegram
-    type: select
-    proxies: [Proxy, Auto, "${N_TUIC}", "${N_SS}"]
-rules:
-${AI_Y}
-${YT_Y}
-${TG_Y}
-${TGC_Y}
-  - DOMAIN-SUFFIX,cn,DIRECT
-  - GEOIP,LAN,DIRECT
-  - GEOIP,CN,DIRECT
-  - MATCH,Proxy
-EOF
 }
 
-# ---------- 订阅服务 (按 User-Agent 自适应) ----------
-write_sub_server() {
-  cat > "$CONF_DIR/sub-server.py" <<'PYEOF'
-#!/usr/bin/env python3
-import hmac, sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-ROOT, PORT, TOKEN = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-FILES = {
-    "sing-box": ("sing-box.json", "application/json; charset=utf-8"),
-    "clash": ("clash.yaml", "text/yaml; charset=utf-8"),
-    "base64": ("base64.txt", "text/plain; charset=utf-8"),
-    "shadowrocket": ("shadowrocket.txt", "text/plain; charset=utf-8"),
-}
-ALIAS = {"sing-box": "sing-box", "singbox": "sing-box", "sfa": "sing-box",
-         "clash": "clash", "mihomo": "clash",
-         "base64": "base64", "v2rayn": "base64",
-         "shadowrocket": "shadowrocket", "sr": "shadowrocket", "xiaohuojian": "shadowrocket"}
-
-def pick(ua):
-    u = (ua or "").lower()
-    if any(k in u for k in ("clash", "mihomo", "verge", "stash")):
-        return "clash"
-    if "shadowrocket" in u:
-        return "shadowrocket"
-    if any(k in u for k in ("sing-box", "singbox", "sfa", "sfi", "sfm")):
-        return "sing-box"
-    return "base64"
-
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        parts = self.path.split("?")[0].strip("/").split("/")
-        if not parts or not hmac.compare_digest(parts[0], TOKEN):
-            return self.send_error(404)
-        kind = parts[1].lower() if len(parts) > 1 and parts[1] else "auto"
-        key = pick(self.headers.get("User-Agent")) if kind == "auto" else ALIAS.get(kind)
-        if key is None:
-            return self.send_error(404)
-        name, ctype = FILES[key]
-        try:
-            data = open(f"{ROOT}/{name}", "rb").read()
-        except OSError:
-            return self.send_error(404)
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-    def log_message(self, *a):
-        pass
-
-ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
-PYEOF
+# ---------- 订阅服务: systemd socket 按需激活 (空闲时不占内存，无常驻进程) ----------
+write_sub_handler() {
+  cat > "$CONF_DIR/sub-handler.sh" <<'HEOF'
+#!/usr/bin/env bash
+# 由 systemd socket 为每个连接启动一次，处理完立即退出。参数: 文件目录 token
+ROOT="$1"; TOKEN="$2"
+reply() { printf 'HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %s\r\nConnection: close\r\n\r\n' "$1" "$2" "$3"; }
+IFS= read -r -t 5 -n 2048 line || exit 0
+line="${line%$'\r'}"
+ua=""
+while IFS= read -r -t 5 -n 4096 h; do
+  h="${h%$'\r'}"
+  [[ -z "$h" ]] && break
+  [[ "${h,,}" == user-agent:* ]] && ua="${h,,}"
+done
+read -r method path _ <<<"$line"
+[[ "$method" == "GET" ]] || { reply "405 Method Not Allowed" text/plain 0; exit 0; }
+path="${path%%\?*}"
+IFS=/ read -r _ tok kind _ <<<"$path"
+[[ -n "$TOKEN" && "$tok" == "$TOKEN" ]] || { reply "404 Not Found" text/plain 0; exit 0; }
+kind="${kind,,}"
+JSON="application/json; charset=utf-8"; TXT="text/plain; charset=utf-8"
+case "${kind:-auto}" in
+  sing-box|singbox|sfa) f=sing-box.json; t="$JSON" ;;
+  shadowrocket|sr)      f=shadowrocket.txt; t="$TXT" ;;
+  auto)
+    case "$ua" in
+      *shadowrocket*) f=shadowrocket.txt; t="$TXT" ;;
+      *sing-box*|*singbox*|*sfa*|*sfi*|*sfm*) f=sing-box.json; t="$JSON" ;;
+      *) f=shadowrocket.txt; t="$TXT" ;;
+    esac ;;
+  *) reply "404 Not Found" text/plain 0; exit 0 ;;
+esac
+[[ -r "$ROOT/$f" ]] || { reply "404 Not Found" text/plain 0; exit 0; }
+reply "200 OK" "$t" "$(wc -c < "$ROOT/$f" | tr -d ' ')"
+cat "$ROOT/$f"
+HEOF
+  chmod 700 "$CONF_DIR/sub-handler.sh"
 }
 
-SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_SR=""; SUB_URL_CLASH=""; SUB_URL_B64=""
+SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_SR=""
 sub_service_apply() {
-  SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_SR=""; SUB_URL_CLASH=""; SUB_URL_B64=""
+  SUB_URL_AUTO=""; SUB_URL_SB=""; SUB_URL_SR=""
+  # 清理旧版常驻 python 订阅服务 (如有)
+  systemctl disable --now sing-box-sub.service >/dev/null 2>&1 || true
+  rm -f "$UNIT_FILE" "$CONF_DIR/sub-server.py"
   if [[ "$SUB" == "1" ]]; then
-    write_sub_server
-    cat > "$UNIT_FILE" <<EOF
+    write_sub_handler
+    cat > "$UNIT_SOCK" <<EOF
 [Unit]
-Description=sing-box subscription server
-After=network.target
+Description=sing-box subscription (on-demand)
 
-[Service]
-ExecStart=/usr/bin/python3 ${CONF_DIR}/sub-server.py ${SUB_DIR} ${SUB_PORT} ${SUB_TOKEN}
-Restart=on-failure
+[Socket]
+ListenStream=0.0.0.0:${SUB_PORT}
+Accept=yes
+MaxConnections=16
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sockets.target
+EOF
+    cat > "$UNIT_SVC" <<EOF
+[Unit]
+Description=sing-box subscription handler
+
+[Service]
+ExecStart=/bin/bash ${CONF_DIR}/sub-handler.sh ${SUB_DIR} ${SUB_TOKEN}
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+RuntimeMaxSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
 EOF
     systemctl daemon-reload
-    systemctl enable sing-box-sub >/dev/null 2>&1
-    systemctl restart sing-box-sub
+    systemctl enable sing-box-sub.socket >/dev/null 2>&1
+    systemctl restart sing-box-sub.socket
     local B="http://${SUB_HOST}:${SUB_PORT}/${SUB_TOKEN}"
-    SUB_URL_AUTO="$B/auto"; SUB_URL_SB="$B/sing-box"; SUB_URL_SR="$B/shadowrocket"; SUB_URL_CLASH="$B/clash"; SUB_URL_B64="$B/base64"
+    SUB_URL_AUTO="$B/auto"; SUB_URL_SB="$B/sing-box"; SUB_URL_SR="$B/shadowrocket"
   else
-    systemctl disable --now sing-box-sub >/dev/null 2>&1 || true
-    rm -f "$UNIT_FILE"
+    systemctl disable --now sing-box-sub.socket >/dev/null 2>&1 || true
+    rm -f "$UNIT_SOCK" "$UNIT_SVC"
     systemctl daemon-reload
   fi
 }
@@ -518,9 +465,7 @@ write_info() {
 sing-box MT / SFA / SFI / SFM : ${SUB_URL_SB:-未启用 (sbx sub on 开启)}
 Shadowrocket (小火箭)          : ${SUB_URL_SR:-未启用}
 自适应(按客户端自动识别)       : ${SUB_URL_AUTO:-未启用}
-Clash / Mihomo (次要)          : ${SUB_URL_CLASH:-未启用}
-v2rayN 等通用 base64 (次要)    : ${SUB_URL_B64:-未启用}
-配置文件目录: ${SUB_DIR}  (sing-box.json / shadowrocket.txt / clash.yaml / base64.txt)
+配置文件目录: ${SUB_DIR}  (sing-box.json / shadowrocket.txt)
 EOF
   cat > "$INFO" <<EOF
 ===== Shadowsocks-2022 =====
@@ -528,7 +473,7 @@ EOF
 端口: ${SS_PORT} (TCP+UDP)
 加密: ${SS_METHOD}
 密码: ${SS_PASS}
-链接: ${SS_LINK}
+链接(通用客户端): ${SS_LINK}
 
 ===== TUIC v5 =====
 地址: ${SERVER}
@@ -538,13 +483,14 @@ UUID: ${TUIC_UUID}
 ALPN: h3
 拥塞控制: bbr
 SNI: ${SNI}
-证书: $([[ "$INSECURE" == "1" ]] && echo "自签 (sing-box 用公钥SHA256: ${SPKI_B64} ; Clash 用证书指纹: ${DER_HEX})" || echo "受信任证书 (acme.sh)")
-链接: ${TUIC_LINK}
+证书: $([[ "$INSECURE" == "1" ]] && echo "自签 (sing-box 用公钥SHA256: ${SPKI_B64} ; 证书SHA256指纹: ${DER_HEX})" || echo "受信任证书 (acme.sh)")
+链接(通用客户端): ${TUIC_LINK}
 小火箭专用链接(SS): ${SR_SS_LINK}
 小火箭专用链接(TUIC): ${SR_TUIC_LINK}
 
 节点名称: ${N_SS} / ${N_TUIC}
 服务端 DNS: ${SERVER_DNS:-system}
+广告拦截: $([[ "${ADBLOCK:-1}" == "0" ]] && echo 关 || echo 开)
 
 $(cat "$SUB_INFO")
 EOF
@@ -575,10 +521,12 @@ sbx_usage() {
   set name <名称|none>        VPS 名称 (节点名 = 国旗 + 名称 + 协议名，如 "🇺🇸 myvps tuic")
   set flag auto|none|国家代码  节点国旗 (auto=按 VPS 出口 IP 检测，如 sbx set flag US)
   set dns system|google|google-udp|cloudflare  服务端解析域名用的 DNS (默认 system，即系统解析器)
+  set adblock on|off          sing-box 客户端广告拦截规则集 (关闭可减少 iOS 内存占用)
   set rule-cdn jsdelivr|github  切换 sing-box 规则集下载源 (国内默认 jsdelivr 镜像)
   reset ss-pass              重置 SS-2022 密钥
   reset tuic                 重置 TUIC 的 UUID 和密码
   reset token                重置订阅路径 token
+  upgrade                    升级 sing-box 内核 (校验失败自动回滚)
   restart | log | uninstall
 修改后会自动校验配置、重启服务、更新防火墙，并重新生成订阅(客户端需更新订阅)。
 EOF
@@ -623,6 +571,8 @@ sbx_set() {
       [[ "$val" == "${SERVER_DNS:-system}" ]] && { yellow "DNS 未变化"; return 0; }
       old="${SERVER_DNS:-system}"; SERVER_DNS="$val"
       if ! commit_server; then SERVER_DNS="$old"; red "修改失败，已回滚"; return 1; fi ;;
+    adblock)
+      case "$val" in on|1) ADBLOCK=1 ;; off|0) ADBLOCK=0 ;; *) red "用法: sbx set adblock on|off"; return 1 ;; esac ;;
     rule-cdn)
       [[ "$val" == "jsdelivr" || "$val" == "github" ]] || { red "可选值: jsdelivr | github"; return 1; }
       RULE_CDN="$val" ;;
@@ -676,6 +626,41 @@ sbx_sub() {
   [[ "$SUB" == "1" ]] && yellow "云厂商安全组需放行 TCP ${SUB_PORT}" || true
 }
 
+# ---------- 升级 sing-box 内核 ----------
+core_version() { sing-box version 2>/dev/null | awk 'NR==1{print $NF}'; }
+sbx_upgrade() {
+  load_state || return 1
+  local bin old new bak
+  bin="$(command -v sing-box)" || { red "未找到 sing-box"; return 1; }
+  old="$(core_version)"; bak="$CONF_DIR/sing-box.bin.bak"
+  cp -f "$bin" "$bak"; cp -f "$CONF" "$CONF.bak" 2>/dev/null || true
+  yellow "当前内核版本: ${old:-未知}，调用官方安装脚本升级 ..."
+  if ! curl -fsSL https://sing-box.app/install.sh | sh; then
+    red "官方安装脚本执行失败，未做任何改动"; return 1
+  fi
+  new="$(core_version)"
+  if [[ -n "$old" && "$new" == "$old" ]]; then green "已经是最新版本 ($new)"; rm -f "$bak"; return 0; fi
+  _rollback() {
+    red "$1，回滚到 ${old:-旧版本}"
+    cp -f "$bak" "$bin.new" && mv -f "$bin.new" "$bin"
+    systemctl restart sing-box || true
+  }
+  # 服务端配置在新内核下必须通过校验，否则回滚
+  if ! sing-box check -c "$CONF"; then _rollback "新内核校验服务端配置未通过"; return 1; fi
+  systemctl restart sing-box; sleep 2
+  if ! systemctl is-active --quiet sing-box; then _rollback "新内核启动失败"; return 1; fi
+  green "内核已升级: ${old:-?} -> ${new:-?}"
+  # 客户端配置只提示，不回滚 (客户端用的是各自 App 里的内核)
+  if [[ -f "$SUB_DIR/sing-box.json" ]]; then
+    if sing-box check -c "$SUB_DIR/sing-box.json" >/dev/null 2>&1; then
+      green "客户端订阅配置在新内核下校验通过"
+    else
+      yellow "提示: 客户端订阅配置在新内核下校验未通过，脚本里的客户端模板可能需要随新版更新"
+    fi
+  fi
+  rm -f "$bak"
+}
+
 do_uninstall() {
   if [[ -f "$STATE" ]]; then
     ( source "$STATE"
@@ -683,8 +668,9 @@ do_uninstall() {
       if [[ "$SUB" == "1" ]]; then fw close tcp "$SUB_PORT"; fi ) || true
   fi
   systemctl disable --now sing-box 2>/dev/null || true
-  systemctl disable --now sing-box-sub 2>/dev/null || true
-  rm -f "$UNIT_FILE"
+  systemctl disable --now sing-box-sub.socket 2>/dev/null || true
+  systemctl disable --now sing-box-sub.service 2>/dev/null || true
+  rm -f "$UNIT_FILE" "$UNIT_SOCK" "$UNIT_SVC"
   systemctl daemon-reload 2>/dev/null || true
   if command -v apt-get >/dev/null; then apt-get purge -y sing-box 2>/dev/null || true
   elif command -v dnf >/dev/null; then dnf remove -y sing-box 2>/dev/null || true
@@ -701,7 +687,8 @@ sbx_main() {
     sub)       sbx_sub "$@" ;;
     set)       sbx_set "$@" ;;
     reset)     sbx_reset "$@" ;;
-    restart)   systemctl restart sing-box; systemctl restart sing-box-sub 2>/dev/null || true; echo "已重启" ;;
+    upgrade)   sbx_upgrade ;;
+    restart)   systemctl restart sing-box; echo "已重启" ;;
     log)       journalctl -u sing-box -e --no-pager ;;
     uninstall) do_uninstall ;;
     *)         sbx_usage ;;
@@ -721,11 +708,11 @@ esac
 # ======================================================================
 # ---------- 依赖 ----------
 if command -v apt-get >/dev/null; then
-  apt-get update -y && apt-get install -y curl openssl ca-certificates socat cron python3 iproute2
+  apt-get update -y && apt-get install -y --no-install-recommends curl openssl ca-certificates iproute2
 elif command -v dnf >/dev/null; then
-  dnf install -y curl openssl ca-certificates socat cronie python3 iproute
+  dnf install -y curl openssl ca-certificates iproute
 elif command -v yum >/dev/null; then
-  yum install -y curl openssl ca-certificates socat cronie python3 iproute
+  yum install -y curl openssl ca-certificates iproute
 else
   red "不支持的系统，请使用 Debian/Ubuntu/CentOS/RHEL 系"; exit 1
 fi
@@ -739,7 +726,7 @@ command -v sing-box >/dev/null || { red "sing-box 安装失败"; exit 1; }
 
 # ---------- 重装: 先停服务并清理旧防火墙端口 ----------
 systemctl stop sing-box 2>/dev/null || true
-systemctl stop sing-box-sub 2>/dev/null || true
+systemctl stop sing-box-sub.socket sing-box-sub.service 2>/dev/null || true
 if [[ -f "$STATE" ]]; then
   ( source "$STATE"
     fw close tcp "$SS_PORT"; fw close udp "$SS_PORT"; fw close udp "$TUIC_PORT"
@@ -754,6 +741,7 @@ SS_PORT="${SS_PORT:-}"; TUIC_PORT="${TUIC_PORT:-}"; SUB_PORT="${SUB_PORT:-}"
 SUB="${SUB:-1}"
 RULE_CDN="${RULE_CDN:-jsdelivr}"
 SERVER_DNS="${SERVER_DNS:-system}"
+ADBLOCK="${ADBLOCK:-1}"; [[ "$ADBLOCK" == "0" || "$ADBLOCK" == "off" ]] && ADBLOCK=0 || ADBLOCK=1
 # VPS 名称: 未指定时用主机名，主机名为空则用 Sing-Box；NODE_NAME= (显式留空) 表示不加 VPS 名称
 if [[ -z "${NODE_NAME+x}" ]]; then
   NODE_NAME="$(hostname 2>/dev/null || true)"
@@ -780,6 +768,10 @@ SPKI_B64=""
 DER_HEX=""
 if [[ -n "$DOMAIN" ]]; then
   yellow "使用 acme.sh 为 $DOMAIN 申请证书 (需 80 端口空闲且域名已解析到本机)..."
+  # socat/cron 仅申请证书与自动续期需要，非域名模式不安装
+  if command -v apt-get >/dev/null; then apt-get install -y --no-install-recommends socat cron
+  elif command -v dnf >/dev/null; then dnf install -y socat cronie
+  else yum install -y socat cronie; fi
   curl -fsSL https://get.acme.sh | sh -s email="admin@${DOMAIN}"
   fw open tcp 80
   ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt
@@ -794,7 +786,7 @@ else
     -keyout "$KEY" -out "$CERT" -days 3650 -subj "/CN=${SNI}" \
     -addext "subjectAltName=DNS:${SNI}" >/dev/null 2>&1
   INSECURE=1
-  # sing-box: SPKI(SHA-256, base64); Clash/Mihomo: 证书DER(SHA-256, hex)
+  # sing-box: SPKI(SHA-256, base64); 小火箭 hpkp: 证书DER(SHA-256)指纹
   SPKI_B64="$(openssl x509 -in "$CERT" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl enc -base64)"
   DER_HEX="$(openssl x509 -in "$CERT" -outform der | openssl dgst -sha256 | awk '{print $NF}')"
 fi
