@@ -7,7 +7,8 @@
 #   SS_PORT=8388 TUIC_PORT=443 bash <(curl -fsSL URL)     # 默认全部随机
 #   SUB=0 bash <(curl -fsSL URL)                          # 不开订阅服务
 #   SNI=example.com bash <(curl -fsSL URL)                # 自定义 TLS 站点名 (默认 addons.mozilla.org)
-#   SERVER_DNS=cloudflare bash <(curl -fsSL URL)          # 服务端 DNS: google(默认) | google-udp | cloudflare | system
+#   NODE_NAME=myvps NODE_FLAG=US bash <(curl -fsSL URL)     # 节点名 = 国旗 + VPS名称(默认主机名) + 协议名; 国旗默认按出口IP检测, NODE_FLAG=none 不显示
+#   SERVER_DNS=cloudflare bash <(curl -fsSL URL)          # 服务端 DNS: system(默认) | google | google-udp | cloudflare
 #   RULE_CDN=github bash <(curl -fsSL URL)                # 规则集源: jsdelivr(默认) | github
 # 安装后管理: sbx (无参数查看全部命令)
 
@@ -40,7 +41,7 @@ green() { echo -e "\033[32m$*\033[0m"; }
 yellow(){ echo -e "\033[33m$*\033[0m"; }
 
 # ---------- 状态持久化 ----------
-STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN SERVER_DNS"
+STATE_VARS="SS_PORT TUIC_PORT SUB SUB_PORT SUB_TOKEN SS_METHOD SS_PASS TUIC_UUID TUIC_PASS DOMAIN SNI INSECURE SPKI_B64 DER_HEX SERVER SUB_HOST RULE_CDN SERVER_DNS NODE_FLAG NODE_NAME"
 save_state() {
   local v
   : > "$STATE"; chmod 600 "$STATE"
@@ -101,14 +102,14 @@ fw() {
 
 # ---------- 服务端配置 ----------
 # 服务端 DNS: VPS 代替客户端解析域名时使用的上游 (客户端用 FakeIP，域名由服务端解析)
-#   google = Google DoT 8.8.8.8 | google-udp = Google 明文 | cloudflare = Cloudflare DoT | system = 系统默认
+#   system = 系统解析器(默认) | google = Google DoT 8.8.8.8 | google-udp = Google 明文 | cloudflare = Cloudflare DoT
 server_dns_json() {
   local srv=""
-  case "${SERVER_DNS:-google}" in
+  case "${SERVER_DNS:-system}" in
     google)      srv='{ "type": "tls", "tag": "upstream", "server": "8.8.8.8" }' ;;
     google-udp)  srv='{ "type": "udp", "tag": "upstream", "server": "8.8.8.8" }' ;;
     cloudflare)  srv='{ "type": "tls", "tag": "upstream", "server": "1.1.1.1" }' ;;
-    *)           return 0 ;;
+    *)           srv='{ "type": "local", "tag": "upstream" }' ;;
   esac
   printf ',\n  "dns": {\n    "servers": [ %s ],\n    "strategy": "prefer_ipv4"\n  },\n  "route": { "default_domain_resolver": "upstream" }' "$srv"
 }
@@ -165,25 +166,56 @@ commit_server() {
   return 0
 }
 
+# ---------- 节点名称 / 国旗 ----------
+urlenc() { python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$1"; }
+flag_from_code() {  # 两位国家代码 -> 国旗 emoji
+  python3 -c 'import sys;c=sys.argv[1].upper();print("".join(chr(0x1F1E6+ord(x)-65) for x in c))' "$1"
+}
+detect_flag() {  # 按 VPS 出口 IP 查询国家，失败则返回空
+  local code="" u
+  for u in https://ipinfo.io/country https://ipapi.co/country/ https://api.country.is; do
+    code="$(curl -fsS --max-time 5 "$u" 2>/dev/null | tr -d '[:space:]' | sed -n 's/.*"country":"\([A-Za-z][A-Za-z]\)".*/\1/p;/^[A-Za-z][A-Za-z]$/p' | head -n1)"
+    [[ "$code" =~ ^[A-Za-z]{2}$ ]] && { flag_from_code "$code"; return 0; }
+  done
+  return 0
+}
+resolve_flag() {  # auto|空=自动检测  none=不要国旗  XX=指定国家代码
+  case "${1:-auto}" in
+    ""|auto) detect_flag ;;
+    none)    echo "" ;;
+    *) if [[ "$1" =~ ^[A-Za-z]{2}$ ]]; then flag_from_code "$1"; else return 1; fi ;;
+  esac
+}
+clean_name() { printf '%s' "$1" | tr -d '"\\$`#%&?'; }
+node_names() {
+  NODE_PREFIX="${NODE_FLAG:+$NODE_FLAG }${NODE_NAME:+$NODE_NAME }"
+  N_SS="${NODE_PREFIX}shadowsocks"
+  N_TUIC="${NODE_PREFIX}tuic"
+}
+
 # ---------- 分享链接 ----------
 build_links() {
+  node_names
+  local E_SS E_TUIC
+  E_SS="$(urlenc "$N_SS")"; E_TUIC="$(urlenc "$N_TUIC")"
   local URL_HOST="$SERVER" ui
   [[ "$SERVER" == *:* ]] && URL_HOST="[$SERVER]"
   ui="$(printf '%s:%s' "$SS_METHOD" "$SS_PASS" | base64 -w0 | tr '+/' '-_' | tr -d '=')"
-  SS_LINK="ss://${ui}@${URL_HOST}:${SS_PORT}#SS2022"
-  TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASS}@${URL_HOST}:${TUIC_PORT}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=${SNI}&allow_insecure=${INSECURE}#TUIC"
+  SS_LINK="ss://${ui}@${URL_HOST}:${SS_PORT}#${E_SS}"
+  TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASS}@${URL_HOST}:${TUIC_PORT}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=${SNI}&allow_insecure=${INSECURE}#${E_TUIC}"
   # Shadowrocket(小火箭)专用: SS 用整段 base64 的传统格式; TUIC 用 peer= 指定 SNI，自签证书用 hpkp= 证书指纹固定，不用 allow_insecure
   local HPKP="" FP_COLON
   if [[ "$INSECURE" == "1" && -n "$DER_HEX" ]]; then
     FP_COLON="$(printf '%s' "$DER_HEX" | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')"
     HPKP="&hpkp=${FP_COLON}"
   fi
-  SR_SS_LINK="ss://$(printf '%s:%s@%s:%s' "$SS_METHOD" "$SS_PASS" "$URL_HOST" "$SS_PORT" | base64 -w0)#SS2022"
-  SR_TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASS}@${URL_HOST}:${TUIC_PORT}?peer=${SNI}&congestion_control=bbr&udp_relay_mode=native&alpn=h3${HPKP}#TUIC"
+  SR_SS_LINK="ss://$(printf '%s:%s@%s:%s' "$SS_METHOD" "$SS_PASS" "$URL_HOST" "$SS_PORT" | base64 -w0)#${E_SS}"
+  SR_TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASS}@${URL_HOST}:${TUIC_PORT}?peer=${SNI}&congestion_control=bbr&udp_relay_mode=native&alpn=h3${HPKP}#${E_TUIC}"
 }
 
 # ---------- 客户端配置生成 ----------
 gen_client_files() {
+  node_names
   local TLS_PIN="" CLASH_FP="" CLASH_SKIP="false"
   if [[ "$INSECURE" == "1" ]]; then
     TLS_PIN=",
@@ -273,7 +305,7 @@ gen_client_files() {
   "outbounds": [
     {
       "type": "tuic",
-      "tag": "TUIC",
+      "tag": "${N_TUIC}",
       "server": "${SERVER}",
       "server_port": ${TUIC_PORT},
       "uuid": "${TUIC_UUID}",
@@ -290,17 +322,17 @@ gen_client_files() {
     },
     {
       "type": "shadowsocks",
-      "tag": "SS2022",
+      "tag": "${N_SS}",
       "server": "${SERVER}",
       "server_port": ${SS_PORT},
       "method": "${SS_METHOD}",
       "password": "${SS_PASS}"
     },
-    { "type": "urltest", "tag": "♻️ 自动选择", "outbounds": ["TUIC", "SS2022"], "url": "http://www.gstatic.com/generate_204", "interval": "5m0s", "tolerance": 50 },
-    { "type": "selector", "tag": "🤖 AI", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "TUIC", "SS2022"] },
-    { "type": "selector", "tag": "▶️ YouTube", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "TUIC", "SS2022"] },
-    { "type": "selector", "tag": "📱 Telegram", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "TUIC", "SS2022"] },
-    { "type": "selector", "tag": "✈️ Proxy", "outbounds": ["♻️ 自动选择", "🎯 direct", "TUIC", "SS2022"] },
+    { "type": "urltest", "tag": "♻️ 自动选择", "outbounds": ["${N_TUIC}", "${N_SS}"], "url": "http://www.gstatic.com/generate_204", "interval": "5m0s", "tolerance": 50 },
+    { "type": "selector", "tag": "🤖 AI", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "${N_TUIC}", "${N_SS}"] },
+    { "type": "selector", "tag": "▶️ YouTube", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "${N_TUIC}", "${N_SS}"] },
+    { "type": "selector", "tag": "📱 Telegram", "outbounds": ["♻️ 自动选择", "✈️ Proxy", "${N_TUIC}", "${N_SS}"] },
+    { "type": "selector", "tag": "✈️ Proxy", "outbounds": ["♻️ 自动选择", "🎯 direct", "${N_TUIC}", "${N_SS}"] },
     { "type": "direct", "tag": "🎯 direct" }
   ],
   "route": {
@@ -347,14 +379,14 @@ dns:
   ipv6: false
   nameserver: [223.5.5.5, 119.29.29.29]
 proxies:
-  - name: SS2022
+  - name: "${N_SS}"
     type: ss
     server: ${SERVER}
     port: ${SS_PORT}
     cipher: ${SS_METHOD}
     password: "${SS_PASS}"
     udp: true
-  - name: TUIC
+  - name: "${N_TUIC}"
     type: tuic
     server: ${SERVER}
     port: ${TUIC_PORT}
@@ -368,21 +400,21 @@ proxies:
 proxy-groups:
   - name: Auto
     type: url-test
-    proxies: [TUIC, SS2022]
+    proxies: ["${N_TUIC}", "${N_SS}"]
     url: https://www.gstatic.com/generate_204
     interval: 300
   - name: Proxy
     type: select
-    proxies: [Auto, TUIC, SS2022, DIRECT]
+    proxies: [Auto, "${N_TUIC}", "${N_SS}", DIRECT]
   - name: AI
     type: select
-    proxies: [Proxy, Auto, TUIC, SS2022]
+    proxies: [Proxy, Auto, "${N_TUIC}", "${N_SS}"]
   - name: YouTube
     type: select
-    proxies: [Proxy, Auto, TUIC, SS2022]
+    proxies: [Proxy, Auto, "${N_TUIC}", "${N_SS}"]
   - name: Telegram
     type: select
-    proxies: [Proxy, Auto, TUIC, SS2022]
+    proxies: [Proxy, Auto, "${N_TUIC}", "${N_SS}"]
 rules:
 ${AI_Y}
 ${YT_Y}
@@ -511,7 +543,8 @@ SNI: ${SNI}
 小火箭专用链接(SS): ${SR_SS_LINK}
 小火箭专用链接(TUIC): ${SR_TUIC_LINK}
 
-服务端 DNS: ${SERVER_DNS:-google}
+节点名称: ${N_SS} / ${N_TUIC}
+服务端 DNS: ${SERVER_DNS:-system}
 
 $(cat "$SUB_INFO")
 EOF
@@ -539,7 +572,9 @@ sbx_usage() {
   set tuic-port [端口|random] 修改 TUIC 端口
   set sub-port [端口|random]  修改订阅端口
   set addr <IP或域名>         修改客户端连接地址 (NAT/动态IP可填 DDNS 域名)
-  set dns google|google-udp|cloudflare|system  服务端解析域名用的 DNS (默认 google)
+  set name <名称|none>        VPS 名称 (节点名 = 国旗 + 名称 + 协议名，如 "🇺🇸 myvps tuic")
+  set flag auto|none|国家代码  节点国旗 (auto=按 VPS 出口 IP 检测，如 sbx set flag US)
+  set dns system|google|google-udp|cloudflare  服务端解析域名用的 DNS (默认 system，即系统解析器)
   set rule-cdn jsdelivr|github  切换 sing-box 规则集下载源 (国内默认 jsdelivr 镜像)
   reset ss-pass              重置 SS-2022 密钥
   reset tuic                 重置 TUIC 的 UUID 和密码
@@ -576,10 +611,17 @@ sbx_set() {
       new="$(pick_port "$val" "$SS_PORT" "$TUIC_PORT")" || return 1
       old="$SUB_PORT"; SUB_PORT="$new"
       if [[ "$SUB" == "1" ]]; then fw open tcp "$new"; fw close tcp "$old"; fi ;;
+    name)
+      NODE_NAME="$(clean_name "$val")"
+      [[ "$val" == "none" ]] && NODE_NAME="" ;;
+    flag)
+      local fl
+      fl="$(resolve_flag "${val:-auto}")" || { red "用法: sbx set flag auto|none|国家代码(如 US、JP、HK)"; return 1; }
+      NODE_FLAG="$fl" ;;
     dns)
       case "$val" in google|google-udp|cloudflare|system) ;; *) red "可选值: google | google-udp | cloudflare | system"; return 1 ;; esac
-      [[ "$val" == "${SERVER_DNS:-google}" ]] && { yellow "DNS 未变化"; return 0; }
-      old="${SERVER_DNS:-google}"; SERVER_DNS="$val"
+      [[ "$val" == "${SERVER_DNS:-system}" ]] && { yellow "DNS 未变化"; return 0; }
+      old="${SERVER_DNS:-system}"; SERVER_DNS="$val"
       if ! commit_server; then SERVER_DNS="$old"; red "修改失败，已回滚"; return 1; fi ;;
     rule-cdn)
       [[ "$val" == "jsdelivr" || "$val" == "github" ]] || { red "可选值: jsdelivr | github"; return 1; }
@@ -711,7 +753,14 @@ SS_PORT="${SS_PORT:-}"; TUIC_PORT="${TUIC_PORT:-}"; SUB_PORT="${SUB_PORT:-}"
 [[ -n "$SUB_PORT" ]] || SUB_PORT="$(rand_port "$SS_PORT" "$TUIC_PORT")"
 SUB="${SUB:-1}"
 RULE_CDN="${RULE_CDN:-jsdelivr}"
-SERVER_DNS="${SERVER_DNS:-google}"
+SERVER_DNS="${SERVER_DNS:-system}"
+# VPS 名称: 未指定时用主机名，主机名为空则用 Sing-Box；NODE_NAME= (显式留空) 表示不加 VPS 名称
+if [[ -z "${NODE_NAME+x}" ]]; then
+  NODE_NAME="$(hostname 2>/dev/null || true)"
+  [[ -n "$NODE_NAME" ]] || NODE_NAME="Sing-Box"
+fi
+NODE_NAME="$(clean_name "$NODE_NAME")"
+NODE_FLAG="$(resolve_flag "${NODE_FLAG:-auto}")" || { yellow "NODE_FLAG 无效，改为自动检测"; NODE_FLAG="$(detect_flag)"; }
 DOMAIN="${DOMAIN:-}"
 SS_METHOD="2022-blake3-aes-128-gcm"
 SS_PASS="$(openssl rand -base64 16)"
