@@ -38,6 +38,7 @@ UNIT_FILE="${UNIT_FILE:-/etc/systemd/system/sing-box-sub.service}"   # 旧版常
 UNIT_SOCK="${UNIT_SOCK:-/etc/systemd/system/sing-box-sub.socket}"
 UNIT_SVC="${UNIT_SVC:-/etc/systemd/system/sing-box-sub@.service}"
 SBX_BIN="${SBX_BIN:-/usr/local/bin/sbx}"
+SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/99-sing-box-udp.conf}"
 
 red()   { echo -e "\033[31m$*\033[0m"; }
 green() { echo -e "\033[32m$*\033[0m"; }
@@ -625,6 +626,23 @@ sbx_sub() {
   [[ "$SUB" == "1" ]] && yellow "云厂商安全组需放行 TCP ${SUB_PORT}" || true
 }
 
+# ---------- UDP 缓冲上限 (TUIC 基于 QUIC) ----------
+# quic-go 官方建议 net.core.rmem_max / wmem_max 不低于 7500000: 默认上限偏小，高带宽下内核会丢包并限制 QUIC 速度。
+# 只调高、不调低；写入独立的 sysctl.d 文件，卸载时删除。注意 sing-box 需要重启后才会按新上限申请缓冲。
+tune_udp_buffers() {
+  local want=7500000 r w
+  r="$(sysctl -n net.core.rmem_max 2>/dev/null)" || r=0
+  w="$(sysctl -n net.core.wmem_max 2>/dev/null)" || w=0
+  [[ "$r" =~ ^[0-9]+$ ]] || r=0
+  [[ "$w" =~ ^[0-9]+$ ]] || w=0
+  if (( r >= want && w >= want )); then return 0; fi
+  if (( r < want )); then r=$want; fi
+  if (( w < want )); then w=$want; fi
+  mkdir -p "$(dirname "$SYSCTL_FILE")"
+  printf 'net.core.rmem_max=%s\nnet.core.wmem_max=%s\n' "$r" "$w" > "$SYSCTL_FILE"
+  sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
+}
+
 # ---------- 升级 sing-box 内核 ----------
 core_version() { sing-box version 2>/dev/null | awk 'NR==1{print $NF}'; }
 sbx_upgrade() {
@@ -675,6 +693,7 @@ do_uninstall() {
   elif command -v dnf >/dev/null; then dnf remove -y sing-box 2>/dev/null || true
   elif command -v yum >/dev/null; then yum remove -y sing-box 2>/dev/null || true
   fi
+  rm -f "$SYSCTL_FILE"
   rm -rf "$CONF_DIR" "$SBX_BIN"
   green "已卸载"
 }
@@ -798,6 +817,9 @@ if [[ "$CC" != "bbr" ]]; then
   grep -q "tcp_congestion_control=bbr" /etc/sysctl.conf || echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
   sysctl -p >/dev/null 2>&1 || true
 fi
+
+# ---------- UDP 缓冲 (在 sing-box 启动前设置，TUIC 才能申请到足够的缓冲) ----------
+tune_udp_buffers
 
 # ---------- 防火墙 ----------
 fw open tcp "$SS_PORT"; fw open udp "$SS_PORT"; fw open udp "$TUIC_PORT"
