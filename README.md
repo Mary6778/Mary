@@ -23,3 +23,4 @@ Deploy a multi-protocol Sing-box instance with a one-click script
 	
 	bash <(curl -fsSL https://raw.githubusercontent.com/Mary6778/Mary/main/install-ss2022-tuic.sh)
 	
+规则设计参考了 fscarmen/client_template,thanks
