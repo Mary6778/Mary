@@ -9,7 +9,7 @@
 #   SNI=example.com bash <(curl -fsSL URL)                # 自定义 TLS 站点名 (默认 addons.mozilla.org)
 #   NODE_NAME=myvps NODE_FLAG=US bash <(curl -fsSL URL)     # 节点名 = 国旗 + VPS名称(默认主机名) + 协议名; 国旗默认按出口IP检测, NODE_FLAG=none 不显示
 #   ADBLOCK=0 bash <(curl -fsSL URL)                      # 关闭客户端广告拦截规则集 (更省 iOS 内存)
-#   SERVER_DNS=cloudflare bash <(curl -fsSL URL)          # 服务端 DNS: system(默认) | google | google-udp | cloudflare
+#   SERVER_DNS=cloudflare bash <(curl -fsSL URL)          # 服务端 DNS: google(默认) | google-udp | cloudflare | system
 #   RULE_CDN=github bash <(curl -fsSL URL)                # 规则集源: jsdelivr(默认) | github
 # 安装后管理: sbx (无参数查看全部命令)
 
@@ -105,10 +105,10 @@ fw() {
 
 # ---------- 服务端配置 ----------
 # 服务端 DNS: VPS 代替客户端解析域名时使用的上游 (客户端用 FakeIP，域名由服务端解析)
-#   system = 系统解析器(默认) | google = Google DoT 8.8.8.8 | google-udp = Google 明文 | cloudflare = Cloudflare DoT
+#   google = Google DoT 8.8.8.8 (默认) | google-udp = Google 明文 | cloudflare = Cloudflare DoT | system = 系统解析器
 server_dns_json() {
   local srv=""
-  case "${SERVER_DNS:-system}" in
+  case "${SERVER_DNS:-google}" in
     google)      srv='{ "type": "tls", "tag": "upstream", "server": "8.8.8.8" }' ;;
     google-udp)  srv='{ "type": "udp", "tag": "upstream", "server": "8.8.8.8" }' ;;
     cloudflare)  srv='{ "type": "tls", "tag": "upstream", "server": "1.1.1.1" }' ;;
@@ -489,7 +489,7 @@ SNI: ${SNI}
 小火箭专用链接(TUIC): ${SR_TUIC_LINK}
 
 节点名称: ${N_SS} / ${N_TUIC}
-服务端 DNS: ${SERVER_DNS:-system}
+服务端 DNS: ${SERVER_DNS:-google}
 广告拦截: $([[ "${ADBLOCK:-1}" == "0" ]] && echo 关 || echo 开)
 
 $(cat "$SUB_INFO")
@@ -520,7 +520,7 @@ sbx_usage() {
   set addr <IP或域名>         修改客户端连接地址 (NAT/动态IP可填 DDNS 域名)
   set name <名称|none>        VPS 名称 (节点名 = 国旗 + 名称 + 协议名，如 "🇺🇸 myvps tuic")
   set flag auto|none|国家代码  节点国旗 (auto=按 VPS 出口 IP 检测，如 sbx set flag US)
-  set dns system|google|google-udp|cloudflare  服务端解析域名用的 DNS (默认 system，即系统解析器)
+  set dns google|google-udp|cloudflare|system  服务端解析域名用的 DNS (默认 google)
   set adblock on|off          sing-box 客户端广告拦截规则集 (关闭可减少 iOS 内存占用)
   set rule-cdn jsdelivr|github  切换 sing-box 规则集下载源 (国内默认 jsdelivr 镜像)
   reset ss-pass              重置 SS-2022 密钥
@@ -568,8 +568,8 @@ sbx_set() {
       NODE_FLAG="$fl" ;;
     dns)
       case "$val" in google|google-udp|cloudflare|system) ;; *) red "可选值: google | google-udp | cloudflare | system"; return 1 ;; esac
-      [[ "$val" == "${SERVER_DNS:-system}" ]] && { yellow "DNS 未变化"; return 0; }
-      old="${SERVER_DNS:-system}"; SERVER_DNS="$val"
+      [[ "$val" == "${SERVER_DNS:-google}" ]] && { yellow "DNS 未变化"; return 0; }
+      old="${SERVER_DNS:-google}"; SERVER_DNS="$val"
       if ! commit_server; then SERVER_DNS="$old"; red "修改失败，已回滚"; return 1; fi ;;
     adblock)
       case "$val" in on|1) ADBLOCK=1 ;; off|0) ADBLOCK=0 ;; *) red "用法: sbx set adblock on|off"; return 1 ;; esac ;;
@@ -740,7 +740,7 @@ SS_PORT="${SS_PORT:-}"; TUIC_PORT="${TUIC_PORT:-}"; SUB_PORT="${SUB_PORT:-}"
 [[ -n "$SUB_PORT" ]] || SUB_PORT="$(rand_port "$SS_PORT" "$TUIC_PORT")"
 SUB="${SUB:-1}"
 RULE_CDN="${RULE_CDN:-jsdelivr}"
-SERVER_DNS="${SERVER_DNS:-system}"
+SERVER_DNS="${SERVER_DNS:-google}"
 ADBLOCK="${ADBLOCK:-1}"; [[ "$ADBLOCK" == "0" || "$ADBLOCK" == "off" ]] && ADBLOCK=0 || ADBLOCK=1
 # VPS 名称: 未指定时用主机名，主机名为空则用 Sing-Box；NODE_NAME= (显式留空) 表示不加 VPS 名称
 if [[ -z "${NODE_NAME+x}" ]]; then
